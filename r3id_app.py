@@ -968,9 +968,43 @@ def outlier_exclusion_sql(avg_digital_lt=None):
             - GREATEST(0, COALESCE(TIMESTAMP_DIFF(sd.surgeon_approval_date, sd.first_psp_review_date, DAY), 0)) <= {threshold})""")
     return " AND ".join(parts)
 
+# ── Short-lived response cache for slow, rarely-changing filter lists ──
+# /config and /analytics/case-types each scan vw_fact_case on every page load but the answer
+# barely changes, so we keep the last good result for a few minutes. Only successful results
+# are stored (errors are never cached). Add ?refresh=true to a request to bypass the cache.
+import time as _time
+import threading as _threading
+
+_RESPONSE_CACHE_TTL_SECONDS = 600   # 10 minutes, same as the Google Sheet caches
+_RESPONSE_CACHE_MAX_ENTRIES = 200   # case-types is keyed by user-supplied filters; keep it bounded
+_response_cache = {}
+_response_cache_lock = _threading.Lock()
+
+def _cache_get(key):
+    with _response_cache_lock:
+        hit = _response_cache.get(key)
+        if hit is None:
+            return None
+        stored_at, value = hit
+        if _time.time() - stored_at > _RESPONSE_CACHE_TTL_SECONDS:
+            _response_cache.pop(key, None)
+            return None
+        return value
+
+def _cache_set(key, value):
+    with _response_cache_lock:
+        if len(_response_cache) >= _RESPONSE_CACHE_MAX_ENTRIES and key not in _response_cache:
+            oldest = min(_response_cache, key=lambda k: _response_cache[k][0])
+            _response_cache.pop(oldest, None)
+        _response_cache[key] = (_time.time(), value)
+
 @app.route("/config", methods=["GET"])
 def config():
     try:
+        if request.args.get("refresh", "").lower() != "true":
+            cached = _cache_get(("config",))
+            if cached is not None:
+                return jsonify(cached)
         # Get live product counts from BigQuery (all time)
         # Pull products directly from live BigQuery — no static list, no duplicates
         df = client.query(f"""
@@ -989,13 +1023,15 @@ def config():
             if matched:
                 groups[g] = matched
 
-        return jsonify({
+        payload = {
             "products": live_products,
             "product_groups": groups,
             "cleared": [p for p in live_products if p in CLEARED_PRODUCTS],
             "custom": [p for p in live_products if p not in CLEARED_PRODUCTS],
             "live_products": live_products,
-        })
+        }
+        _cache_set(("config",), payload)
+        return jsonify(payload)
     except Exception as e:
         return handle_error(request.endpoint, e)
 
@@ -1055,6 +1091,12 @@ def case_types():
         product = args.get('product', '').strip()
         product_group = args.get('product_group', '').strip()
 
+        cache_key = ("case_types", product, product_group)
+        if args.get("refresh", "").lower() != "true":
+            cached = _cache_get(cache_key)
+            if cached is not None:
+                return jsonify(cached)
+
         conditions = ["f.deleted = false", "f.case_type_name IS NOT NULL"]
         if product:
             prods = [p.strip() for p in product.split(',')]
@@ -1077,7 +1119,9 @@ def case_types():
             ORDER BY case_count DESC
         """
         rows = client.query(query).to_dataframe().astype(str).to_dict(orient="records")
-        return jsonify({"case_types": rows})
+        payload = {"case_types": rows}
+        _cache_set(cache_key, payload)
+        return jsonify(payload)
     except Exception as e:
         return handle_error(request.endpoint, e)
 
